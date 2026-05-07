@@ -239,6 +239,7 @@ class ModelSwitchResult:
     api_key: str = ""
     base_url: str = ""
     api_mode: str = ""
+    credential_pool: Any = None
     error_message: str = ""
     warning_message: str = ""
     provider_label: str = ""
@@ -818,6 +819,7 @@ def switch_model(
     api_key = current_api_key
     base_url = current_base_url
     api_mode = ""
+    credential_pool = None
 
     if provider_changed or explicit_provider:
         try:
@@ -828,6 +830,7 @@ def switch_model(
             api_key = runtime.get("api_key", "")
             base_url = runtime.get("base_url", "")
             api_mode = runtime.get("api_mode", "")
+            credential_pool = runtime.get("credential_pool")
         except Exception as e:
             return ModelSwitchResult(
                 success=False,
@@ -853,6 +856,7 @@ def switch_model(
                 api_key = runtime.get("api_key", "")
                 base_url = runtime.get("base_url", "")
                 api_mode = runtime.get("api_mode", "")
+                credential_pool = runtime.get("credential_pool")
         except Exception:
             pass
 
@@ -957,6 +961,7 @@ def switch_model(
     hermes_warn = _check_hermes_model_warning(new_model)
     if hermes_warn:
         warnings.append(hermes_warn)
+    warning_message = "\n".join(warnings)
 
     # --- Build result ---
     return ModelSwitchResult(
@@ -967,7 +972,8 @@ def switch_model(
         api_key=api_key,
         base_url=base_url,
         api_mode=api_mode,
-        warning_message=" | ".join(warnings) if warnings else "",
+        credential_pool=credential_pool,
+        warning_message=warning_message,
         provider_label=provider_label,
         resolved_via_alias=resolved_alias,
         capabilities=capabilities,

@@ -255,6 +255,17 @@ class TestEditSkill:
         content = (tmp_path / "my-skill" / "SKILL.md").read_text()
         assert "Updated description" in content
 
+    def test_edit_bundled_skill_blocked(self, tmp_path):
+        skill_dir = tmp_path / "my-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(VALID_SKILL_CONTENT)
+        with patch("tools.skill_manager_tool._find_skill", return_value={"path": skill_dir}), \
+             patch("tools.skill_manager_tool._pinned_guard", return_value=None), \
+             patch("tools.skill_manager_tool._bundled_hub_guard", return_value="blocked bundled"):
+            result = _edit_skill("my-skill", VALID_SKILL_CONTENT_2)
+        assert result["success"] is False
+        assert result["error"] == "blocked bundled"
+
     def test_edit_nonexistent_skill(self, tmp_path):
         with _skill_dir(tmp_path):
             result = _edit_skill("nonexistent", VALID_SKILL_CONTENT)
@@ -359,6 +370,18 @@ class TestDeleteSkill:
             result = _delete_skill("my-skill")
         assert result["success"] is True
         assert not (tmp_path / "my-skill").exists()
+
+    def test_delete_hub_skill_blocked(self, tmp_path):
+        skill_dir = tmp_path / "my-skill"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(VALID_SKILL_CONTENT)
+        with patch("tools.skill_manager_tool._find_skill", return_value={"path": skill_dir}), \
+             patch("tools.skill_manager_tool._pinned_guard", return_value=None), \
+             patch("tools.skill_manager_tool._bundled_hub_guard", return_value="blocked hub"):
+            result = _delete_skill("my-skill")
+        assert result["success"] is False
+        assert result["error"] == "blocked hub"
+        assert skill_dir.exists()
 
     def test_delete_nonexistent(self, tmp_path):
         with _skill_dir(tmp_path):
