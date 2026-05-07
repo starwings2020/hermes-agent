@@ -4,6 +4,17 @@
 
 # Hermes Agent ☤
 
+> Fork note for `starwings2020/hermes-agent`
+>
+> This repo tracks `NousResearch/hermes-agent` and carries local overlay work for 知微 / Hermes private usage.
+>
+> Current fork-specific additions include:
+> - execution responsibility bounce-back gate (`要不要继续` 类低风险回抛自动重写)
+> - local overlay alignment / patch carry
+> - 知微侧实验性适配与验证提交
+>
+> Upstream docs remain the primary product reference. This fork is the working branch for local customizations.
+
 <p align="center">
   <a href="https://hermes-agent.nousresearch.com/docs/"><img src="https://img.shields.io/badge/Docs-hermes--agent.nousresearch.com-FFD700?style=for-the-badge" alt="Documentation"></a>
   <a href="https://discord.gg/NousResearch"><img src="https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"></a>
