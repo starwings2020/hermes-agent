@@ -10042,6 +10042,7 @@ class AIAgent:
             except Exception:
                 pass
 
+            _block_msg = None
             if isinstance(_pre_tool_directive, dict):
                 if _pre_tool_directive.get("action") == "block":
                     _block_msg = _pre_tool_directive.get("message")
@@ -10051,9 +10052,25 @@ class AIAgent:
                     rewritten_args = _pre_tool_directive.get("args")
                     if isinstance(rewritten_args, dict):
                         function_args = rewritten_args
-                        _block_msg = None
-            else:
-                _block_msg = None
+
+            # Back-compat: older plugin/tests still patch the legacy helper,
+            # which remains the canonical single-fire block shim used by
+            # model_tools.handle_function_call(). If no directive blocked yet,
+            # consult the legacy helper before proceeding.
+            if _block_msg is None:
+                try:
+                    from hermes_cli.plugins import get_pre_tool_call_block_message
+                    legacy_block_msg = get_pre_tool_call_block_message(
+                        function_name,
+                        function_args,
+                        task_id=effective_task_id or "",
+                        session_id=self.session_id or "",
+                        tool_call_id=getattr(tool_call, "id", "") or "",
+                    )
+                except Exception:
+                    legacy_block_msg = None
+                if isinstance(legacy_block_msg, str) and legacy_block_msg:
+                    _block_msg = legacy_block_msg
 
             _guardrail_block_decision: ToolGuardrailDecision | None = None
             if _block_msg is None:
