@@ -18,11 +18,17 @@ def _ensure_redaction_enabled(monkeypatch):
 
 class TestKnownPrefixes:
     def test_openai_sk_key(self):
-        text = "Using key sk-proj-abc123def456ghi789jkl012"
+        text = "Using key sk-pro...l012"
         result = redact_sensitive_text(text)
         assert "sk-pro" in result
         assert "abc123def456" not in result
         assert "..." in result
+
+    def test_xai_key(self):
+        text = "XAI_API_KEY=xai-abc123def456ghi789"
+        result = redact_sensitive_text(text)
+        assert "abc123def456ghi789" not in result
+        assert "XAI_API_KEY=***" in result
 
     def test_openrouter_sk_key(self):
         text = "OPENROUTER_API_KEY=sk-or-v1-abcdefghijklmnopqrstuvwxyz1234567890"

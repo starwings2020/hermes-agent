@@ -25,8 +25,9 @@ import re
 from typing import Dict, Any, List, Optional, Union
 
 from agent.auxiliary_client import async_call_llm, extract_content_or_reasoning
+
 MAX_SESSION_CHARS = 100_000
-MAX_SUMMARY_TOKENS = 10000
+MAX_SUMMARY_TOKENS = 1200
 
 
 def _get_session_search_max_concurrency(default: int = 3) -> int:
@@ -51,10 +52,7 @@ def _get_session_search_max_concurrency(default: int = 3) -> int:
 
 
 def _format_timestamp(ts: Union[int, float, str, None]) -> str:
-    """Convert a Unix timestamp (float/int) or ISO string to a human-readable date.
-
-    Returns "unknown" for None, str(ts) if conversion fails.
-    """
+    """Convert a Unix timestamp (float/int) or ISO string to a human-readable date."""
     if ts is None:
         return "unknown"
     try:
@@ -69,7 +67,6 @@ def _format_timestamp(ts: Union[int, float, str, None]) -> str:
                 return dt.strftime("%B %d, %Y at %I:%M %p")
             return ts
     except (ValueError, OSError, OverflowError) as e:
-        # Log specific errors for debugging while gracefully handling edge cases
         logging.debug("Failed to format timestamp %s: %s", ts, e, exc_info=True)
     except Exception as e:
         logging.debug("Unexpected error formatting timestamp %s: %s", ts, e, exc_info=True)
@@ -85,12 +82,10 @@ def _format_conversation(messages: List[Dict[str, Any]]) -> str:
         tool_name = msg.get("tool_name")
 
         if role == "TOOL" and tool_name:
-            # Truncate long tool outputs
             if len(content) > 500:
                 content = content[:250] + "\n...[truncated]...\n" + content[-250:]
             parts.append(f"[TOOL:{tool_name}]: {content}")
         elif role == "ASSISTANT":
-            # Include tool call names if present
             tool_calls = msg.get("tool_calls")
             if tool_calls and isinstance(tool_calls, list):
                 tc_names = []
@@ -110,22 +105,8 @@ def _format_conversation(messages: List[Dict[str, Any]]) -> str:
     return "\n\n".join(parts)
 
 
-def _truncate_around_matches(
-    full_text: str, query: str, max_chars: int = MAX_SESSION_CHARS
-) -> str:
-    """
-    Truncate a conversation transcript to *max_chars*, choosing a window
-    that maximises coverage of positions where the *query* actually appears.
-
-    Strategy (in priority order):
-    1. Try to find the full query as a phrase (case-insensitive).
-    2. If no phrase hit, look for positions where all query terms appear
-       within a 200-char proximity window (co-occurrence).
-    3. Fall back to individual term positions.
-
-    Once candidate positions are collected the function picks the window
-    start that covers the most of them.
-    """
+def _truncate_around_matches(full_text: str, query: str, max_chars: int = MAX_SESSION_CHARS) -> str:
+    """Truncate a transcript to max_chars while preserving the best match window."""
     if len(full_text) <= max_chars:
         return full_text
 
@@ -133,31 +114,23 @@ def _truncate_around_matches(
     query_lower = query.lower().strip()
     match_positions: list[int] = []
 
-    # --- 1. Full-phrase search ------------------------------------------------
     phrase_pat = re.compile(re.escape(query_lower))
     match_positions = [m.start() for m in phrase_pat.finditer(text_lower)]
 
-    # --- 2. Proximity co-occurrence of all terms (within 200 chars) -----------
     if not match_positions:
         terms = query_lower.split()
         if len(terms) > 1:
-            # Collect every occurrence of each term
             term_positions: dict[str, list[int]] = {}
             for t in terms:
-                term_positions[t] = [
-                    m.start() for m in re.finditer(re.escape(t), text_lower)
-                ]
-            # Slide through positions of the rarest term and check proximity
+                term_positions[t] = [m.start() for m in re.finditer(re.escape(t), text_lower)]
             rarest = min(terms, key=lambda t: len(term_positions.get(t, [])))
             for pos in term_positions.get(rarest, []):
                 if all(
                     any(abs(p - pos) < 200 for p in term_positions.get(t, []))
-                    for t in terms
-                    if t != rarest
+                    for t in terms if t != rarest
                 ):
                     match_positions.append(pos)
 
-    # --- 3. Individual term positions (last resort) ---------------------------
     if not match_positions:
         terms = query_lower.split()
         for t in terms:
@@ -165,18 +138,15 @@ def _truncate_around_matches(
                 match_positions.append(m.start())
 
     if not match_positions:
-        # Nothing at all — take from the start
         truncated = full_text[:max_chars]
         suffix = "\n\n...[later conversation truncated]..." if max_chars < len(full_text) else ""
         return truncated + suffix
 
-    # --- Pick window that covers the most match positions ---------------------
     match_positions.sort()
-
     best_start = 0
     best_count = 0
     for candidate in match_positions:
-        ws = max(0, candidate - max_chars // 4)  # bias: 25% before, 75% after
+        ws = max(0, candidate - max_chars // 4)
         we = ws + max_chars
         if we > len(full_text):
             ws = max(0, len(full_text) - max_chars)
@@ -188,16 +158,13 @@ def _truncate_around_matches(
 
     start = best_start
     end = min(len(full_text), start + max_chars)
-
     truncated = full_text[start:end]
     prefix = "...[earlier conversation truncated]...\n\n" if start > 0 else ""
     suffix = "\n\n...[later conversation truncated]..." if end < len(full_text) else ""
     return prefix + truncated + suffix
 
 
-async def _summarize_session(
-    conversation_text: str, query: str, session_meta: Dict[str, Any]
-) -> Optional[str]:
+async def _summarize_session(conversation_text: str, query: str, session_meta: Dict[str, Any]) -> Optional[str]:
     """Summarize a single session conversation focused on the search query."""
     system_prompt = (
         "You are reviewing a past conversation transcript to help recall what happened. "
@@ -237,7 +204,6 @@ async def _summarize_session(
             content = extract_content_or_reasoning(response)
             if content:
                 return content
-            # Reasoning-only / empty — let the retry loop handle it
             logging.warning("Session search LLM returned empty content (attempt %d/%d)", attempt + 1, max_retries)
             if attempt < max_retries - 1:
                 await asyncio.sleep(1 * (attempt + 1))
@@ -259,22 +225,19 @@ async def _summarize_session(
                 return None
 
 
-# Sources that are excluded from session browsing/searching by default.
-# Third-party integrations (Paperclip agents, etc.) tag their sessions with
-# HERMES_SESSION_SOURCE=tool so they don't clutter the user's session history.
 _HIDDEN_SESSION_SOURCES = ("tool",)
 
 
-def _list_recent_sessions(db, limit: int, current_session_id: str = None) -> str:
+def _list_recent_sessions(db, limit: int, current_session_id: str = None, user_id: str = None) -> str:
     """Return metadata for the most recent sessions (no LLM calls)."""
     try:
         sessions = db.list_sessions_rich(
             limit=limit + 5,
             exclude_sources=list(_HIDDEN_SESSION_SOURCES),
             order_by_last_active=True,
+            user_id=user_id,
         )  # fetch extra to skip current
 
-        # Resolve current session lineage to exclude it
         current_root = None
         if current_session_id:
             try:
@@ -295,7 +258,6 @@ def _list_recent_sessions(db, limit: int, current_session_id: str = None) -> str
             sid = s.get("id", "")
             if current_root and (sid == current_root or sid == current_session_id):
                 continue
-            # Skip child/delegation sessions (they have parent_session_id)
             if s.get("parent_session_id"):
                 continue
             results.append({
@@ -328,6 +290,7 @@ def session_search(
     limit: int = 3,
     db=None,
     current_session_id: str = None,
+    user_id: str = None,
 ) -> str:
     """
     Search past sessions and return focused summaries of matching conversations.
@@ -339,36 +302,30 @@ def session_search(
     if db is None:
         return tool_error("Session database not available.", success=False)
 
-    # Defensive: models (especially open-source) may send non-int limit values
-    # (None when JSON null, string "int", or even a type object).  Coerce to a
-    # safe integer before any arithmetic/comparison to prevent TypeError.
     if not isinstance(limit, int):
         try:
             limit = int(limit)
         except (TypeError, ValueError):
             limit = 3
-    limit = max(1, min(limit, 5))  # Clamp to [1, 5]
+    limit = max(1, min(limit, 5))
 
-    # Recent sessions mode: when query is empty, return metadata for recent sessions.
-    # No LLM calls — just DB queries for titles, previews, timestamps.
     if not query or not query.strip():
-        return _list_recent_sessions(db, limit, current_session_id)
+        return _list_recent_sessions(db, limit, current_session_id, user_id=user_id)
 
     query = query.strip()
 
     try:
-        # Parse role filter
         role_list = None
         if role_filter and role_filter.strip():
             role_list = [r.strip() for r in role_filter.split(",") if r.strip()]
 
-        # FTS5 search -- get matches ranked by relevance
         raw_results = db.search_messages(
             query=query,
             role_filter=role_list,
             exclude_sources=list(_HIDDEN_SESSION_SOURCES),
-            limit=50,  # Get more matches to find unique sessions
+            limit=50,
             offset=0,
+            user_id=user_id,
         )
 
         if not raw_results:
@@ -380,10 +337,7 @@ def session_search(
                 "message": "No matching sessions found.",
             }, ensure_ascii=False)
 
-        # Resolve child sessions to their parent — delegation stores detailed
-        # content in child sessions, but the user's conversation is the parent.
         def _resolve_to_parent(session_id: str) -> str:
-            """Walk delegation chain to find the root parent session ID."""
             visited = set()
             sid = session_id
             while sid and sid not in visited:
@@ -407,19 +361,12 @@ def session_search(
                     break
             return sid
 
-        current_lineage_root = (
-            _resolve_to_parent(current_session_id) if current_session_id else None
-        )
+        current_lineage_root = _resolve_to_parent(current_session_id) if current_session_id else None
 
-        # Group by resolved (parent) session_id, dedup, skip the current
-        # session lineage. Compression and delegation create child sessions
-        # that still belong to the same active conversation.
         seen_sessions = {}
         for result in raw_results:
             raw_sid = result["session_id"]
             resolved_sid = _resolve_to_parent(raw_sid)
-            # Skip the current session lineage — the agent already has that
-            # context, even if older turns live in parent fragments.
             if current_lineage_root and resolved_sid == current_lineage_root:
                 continue
             if current_session_id and raw_sid == current_session_id:
@@ -431,7 +378,6 @@ def session_search(
             if len(seen_sessions) >= limit:
                 break
 
-        # Prepare all sessions for parallel summarization
         tasks = []
         for session_id, match_info in seen_sessions.items():
             try:
@@ -450,9 +396,7 @@ def session_search(
                     exc_info=True,
                 )
 
-        # Summarize all sessions in parallel
         async def _summarize_all() -> List[Union[str, Exception]]:
-            """Summarize all sessions with bounded concurrency."""
             max_concurrency = min(_get_session_search_max_concurrency(), max(1, len(tasks)))
             semaphore = asyncio.Semaphore(max_concurrency)
 
@@ -460,26 +404,14 @@ def session_search(
                 async with semaphore:
                     return await _summarize_session(text, query, meta)
 
-            coros = [
-                _bounded_summary(text, meta)
-                for _, _, text, meta in tasks
-            ]
+            coros = [_bounded_summary(text, meta) for _, _, text, meta in tasks]
             return await asyncio.gather(*coros, return_exceptions=True)
 
         try:
-            # Use _run_async() which properly manages event loops across
-            # CLI, gateway, and worker-thread contexts.  The previous
-            # pattern (asyncio.run() in a ThreadPoolExecutor) created a
-            # disposable event loop that conflicted with cached
-            # AsyncOpenAI/httpx clients bound to a different loop,
-            # causing deadlocks in gateway mode (#2681).
             from model_tools import _run_async
             results = _run_async(_summarize_all())
         except concurrent.futures.TimeoutError:
-            logging.warning(
-                "Session summarization timed out after 60 seconds",
-                exc_info=True,
-            )
+            logging.warning("Session summarization timed out after 60 seconds", exc_info=True)
             return json.dumps({
                 "success": False,
                 "error": "Session summarization timed out. Try a more specific query or reduce the limit.",
@@ -511,8 +443,6 @@ def session_search(
             if result:
                 entry["summary"] = result
             else:
-                # Fallback: raw preview so matched sessions aren't silently
-                # dropped when the summarizer is unavailable (fixes #3409).
                 preview = (conversation_text[:500] + "\n…[truncated]") if conversation_text else "No preview available."
                 entry["summary"] = f"[Raw preview — summarization unavailable]\n{preview}"
 
@@ -587,7 +517,6 @@ SESSION_SEARCH_SCHEMA = {
 }
 
 
-# --- Registry ---
 from tools.registry import registry, tool_error
 
 registry.register(
@@ -599,7 +528,9 @@ registry.register(
         role_filter=args.get("role_filter"),
         limit=args.get("limit", 3),
         db=kw.get("db"),
-        current_session_id=kw.get("current_session_id")),
+        current_session_id=kw.get("current_session_id"),
+        user_id=kw.get("user_id"),
+    ),
     check_fn=check_session_search_requirements,
     emoji="🔍",
 )

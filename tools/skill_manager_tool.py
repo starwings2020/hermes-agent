@@ -164,6 +164,40 @@ def _pinned_guard(name: str) -> Optional[str]:
 MAX_SKILL_CONTENT_CHARS = 100_000   # ~36k tokens at 2.75 chars/token
 MAX_SKILL_FILE_BYTES = 1_048_576    # 1 MiB per supporting file
 
+
+def _bundled_hub_guard(name: str) -> Optional[str]:
+    """Return a refusal message if *name* is a bundled or hub-installed skill.
+
+    Bundled skills (shipped with Hermes) and hub-installed skills are off-limits
+    to ``skill_manage`` so prompt injection cannot overwrite trusted upstream
+    skills in-place. Best effort only: lookup failures do not block writes.
+    """
+    try:
+        from tools.skills_sync import _get_bundled_dir, _discover_bundled_skills
+
+        bundled_dir = _get_bundled_dir()
+        if bundled_dir.exists():
+            bundled_names = {bname for bname, _ in _discover_bundled_skills(bundled_dir)}
+            if name in bundled_names:
+                return (
+                    f"Skill '{name}' is a bundled skill and cannot be modified by skill_manage. "
+                    "Copy it to your local skills directory first if you need a writable variant."
+                )
+    except Exception:
+        logger.debug("bundled-hub-guard bundled lookup failed for %s", name, exc_info=True)
+
+    try:
+        hub_marker = get_hermes_home() / "skills" / name / ".hub-source"
+        if hub_marker.exists():
+            return (
+                f"Skill '{name}' is a hub-installed skill and cannot be modified by skill_manage. "
+                "Copy it under a different local name first if you need to override it."
+            )
+    except Exception:
+        logger.debug("bundled-hub-guard hub lookup failed for %s", name, exc_info=True)
+
+    return None
+
 # Characters allowed in skill names (filesystem-safe, URL-friendly)
 VALID_NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]*$')
 
@@ -439,6 +473,10 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
     if not existing:
         return {"success": False, "error": f"Skill '{name}' not found. Use skills_list() to see available skills."}
 
+    bundled_err = _bundled_hub_guard(name)
+    if bundled_err:
+        return {"success": False, "error": bundled_err}
+
     skill_md = existing["path"] / "SKILL.md"
     # Back up original content for rollback
     original_content = skill_md.read_text(encoding="utf-8") if skill_md.exists() else None
@@ -478,6 +516,10 @@ def _patch_skill(
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": f"Skill '{name}' not found."}
+
+    bundled_err = _bundled_hub_guard(name)
+    if bundled_err:
+        return {"success": False, "error": bundled_err}
 
     skill_dir = existing["path"]
 
@@ -571,6 +613,10 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
     pinned_err = _pinned_guard(name)
     if pinned_err:
         return {"success": False, "error": pinned_err}
+
+    bundled_err = _bundled_hub_guard(name)
+    if bundled_err:
+        return {"success": False, "error": bundled_err}
 
     # Validate absorbed_into target when declared non-empty
     if absorbed_into is not None and isinstance(absorbed_into, str) and absorbed_into.strip():
@@ -670,6 +716,10 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": f"Skill '{name}' not found."}
+
+    bundled_err = _bundled_hub_guard(name)
+    if bundled_err:
+        return {"success": False, "error": bundled_err}
 
     skill_dir = existing["path"]
 

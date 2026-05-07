@@ -546,8 +546,48 @@ def _coerce_required_int(value: Any, default: int, min_value: int = 0) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _build_markdown_post_payload(content: str) -> str:
-    rows = _build_markdown_post_rows(content)
+def _normalize_outbound_mentions(mentions: Any) -> List[Dict[str, str]]:
+    normalized: List[Dict[str, str]] = []
+    if not isinstance(mentions, list):
+        return normalized
+
+    for item in mentions:
+        if not isinstance(item, dict):
+            continue
+        open_id = str(item.get("open_id", "") or "").strip()
+        user_id = str(item.get("user_id", "") or "").strip()
+        if not open_id and not user_id:
+            continue
+        user_name = (
+            str(item.get("user_name", "") or "").strip()
+            or str(item.get("name", "") or "").strip()
+            or str(item.get("text", "") or "").strip()
+            or open_id
+            or user_id
+        )
+        mention_payload = {"tag": "at", "user_name": user_name}
+        if open_id:
+            mention_payload["open_id"] = open_id
+        if user_id:
+            mention_payload["user_id"] = user_id
+        normalized.append(mention_payload)
+    return normalized
+
+
+def _build_markdown_post_payload(content: str, mentions: Optional[List[Dict[str, str]]] = None) -> str:
+    rows = _build_markdown_post_rows(content) if content else []
+
+    normalized_mentions = _normalize_outbound_mentions(mentions)
+    if normalized_mentions:
+        mention_row: List[Dict[str, str]] = []
+        for index, mention in enumerate(normalized_mentions):
+            if index:
+                mention_row.append({"tag": "text", "text": " "})
+            mention_row.append(mention)
+        rows.append(mention_row)
+
+    if not rows:
+        rows = [[{"tag": "text", "text": ""}]]
     return json.dumps(
         {
             "zh_cn": {
@@ -1711,7 +1751,7 @@ class FeishuAdapter(BasePlatformAdapter):
 
         try:
             for chunk in chunks:
-                msg_type, payload = self._build_outbound_payload(chunk)
+                msg_type, payload = self._build_outbound_payload(chunk, metadata=metadata)
                 try:
                     response = await self._feishu_send_with_retry(
                         chat_id=chat_id,
@@ -4004,15 +4044,20 @@ class FeishuAdapter(BasePlatformAdapter):
     # Outbound payload construction and send pipeline
     # =========================================================================
 
-    def _build_outbound_payload(self, content: str) -> tuple[str, str]:
+    def _build_outbound_payload(
+        self,
+        content: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> tuple[str, str]:
+        mentions = _normalize_outbound_mentions((metadata or {}).get("mentions"))
         # Feishu post-type 'md' elements do not render markdown tables; sending
         # table content as post causes the message to appear blank on the client.
         # Force plain text for anything that looks like a markdown table.
         if _MARKDOWN_TABLE_RE.search(content):
             text_payload = {"text": content}
             return "text", json.dumps(text_payload, ensure_ascii=False)
-        if _MARKDOWN_HINT_RE.search(content):
-            return "post", _build_markdown_post_payload(content)
+        if mentions or _MARKDOWN_HINT_RE.search(content):
+            return "post", _build_markdown_post_payload(content, mentions=mentions)
         text_payload = {"text": content}
         return "text", json.dumps(text_payload, ensure_ascii=False)
 

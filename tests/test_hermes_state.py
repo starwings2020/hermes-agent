@@ -579,6 +579,17 @@ class TestFTS5Search:
         roles = [r["role"] for r in results]
         assert all(r == "assistant" for r in roles)
 
+    def test_search_with_user_id_filter(self, db):
+        db.create_session(session_id="s1", source="cli", user_id="u1")
+        db.append_message("s1", role="user", content="shared term from user one")
+
+        db.create_session(session_id="s2", source="cli", user_id="u2")
+        db.append_message("s2", role="user", content="shared term from user two")
+
+        results = db.search_messages("shared term", user_id="u2")
+        assert len(results) >= 1
+        assert all(r["session_id"] == "s2" for r in results)
+
     def test_search_returns_context(self, db):
         db.create_session(session_id="s1", source="cli")
         db.append_message("s1", role="user", content="Tell me about Kubernetes")
