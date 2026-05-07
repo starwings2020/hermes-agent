@@ -38,12 +38,15 @@ from unittest.mock import patch, MagicMock
 
 from tools.code_execution_tool import (
     SANDBOX_ALLOWED_TOOLS,
+    DEFAULT_MAX_MEMORY_MB,
     execute_code,
     generate_hermes_tools_module,
     check_sandbox_requirements,
     build_execute_code_schema,
     EXECUTE_CODE_SCHEMA,
     _TOOL_DOC_LINES,
+    _build_child_preexec_fn,
+    _memory_limit_bytes_from_config,
     _execute_remote,
 )
 
@@ -174,6 +177,71 @@ class TestExecuteCodeRemoteTempDir(unittest.TestCase):
         self.assertIn("rm -rf /data/data/com.termux/files/usr/tmp/hermes_exec_", cleanup_cmd)
         self.assertNotIn("mkdir -p /tmp/hermes_exec_", mkdir_cmd)
 
+    def test_execute_remote_prefixes_python_with_memory_ulimit(self):
+        class FakeEnv:
+            def __init__(self):
+                self.commands = []
+
+            def get_temp_dir(self):
+                return "/tmp"
+
+            def execute(self, command, cwd=None, timeout=None):
+                self.commands.append((command, cwd, timeout))
+                if "command -v python3" in command:
+                    return {"output": "OK\n"}
+                if "python3 script.py" in command:
+                    return {"output": "hello\n", "returncode": 0}
+                return {"output": "", "returncode": 0}
+
+        env = FakeEnv()
+        fake_thread = MagicMock()
+
+        with patch("tools.code_execution_tool._load_config", return_value={"timeout": 30, "max_tool_calls": 5, "max_memory_mb": 256}), \
+             patch("tools.code_execution_tool._get_or_create_env", return_value=(env, "ssh")), \
+             patch("tools.code_execution_tool._ship_file_to_remote"), \
+             patch("tools.code_execution_tool.threading.Thread", return_value=fake_thread):
+            result = json.loads(_execute_remote("print('hello')", "task-1", ["terminal"]))
+
+        self.assertEqual(result["status"], "success")
+        run_cmd = next(cmd for cmd, _, _ in env.commands if "python3 script.py" in cmd)
+        self.assertIn("ulimit -v 262144 &&", run_cmd)
+        self.assertIn("HERMES_RPC_DIR=/tmp/hermes_exec_", run_cmd)
+
+    def test_execute_remote_memory_error_includes_chunking_hint(self):
+        class FakeEnv:
+            def __init__(self):
+                self.commands = []
+
+            def get_temp_dir(self):
+                return "/tmp"
+
+            def execute(self, command, cwd=None, timeout=None):
+                self.commands.append((command, cwd, timeout))
+                if "command -v python3" in command:
+                    return {"output": "OK\n"}
+                if "python3 script.py" in command:
+                    return {
+                        "output": "Traceback (most recent call last):\nMemoryError: boom\n",
+                        "returncode": 1,
+                    }
+                return {"output": "", "returncode": 0}
+
+        env = FakeEnv()
+        fake_thread = MagicMock()
+
+        with patch("tools.code_execution_tool._load_config", return_value={"timeout": 30, "max_tool_calls": 5}), \
+             patch("tools.code_execution_tool._get_or_create_env", return_value=(env, "ssh")), \
+             patch("tools.code_execution_tool._ship_file_to_remote"), \
+             patch("tools.code_execution_tool.threading.Thread", return_value=fake_thread):
+            result = json.loads(_execute_remote("raise MemoryError('boom')", "task-1", ["terminal"]))
+
+        self.assertEqual(result["status"], "error")
+        combined = result.get("error", "") + "\n" + result.get("output", "")
+        self.assertIn("MemoryError", combined)
+        self.assertIn("read_file", combined)
+        self.assertIn("search_files", combined)
+        self.assertIn("smaller chunks", combined)
+
 
 @unittest.skipIf(sys.platform == "win32", "UDS not available on Windows")
 class TestExecuteCode(unittest.TestCase):
@@ -242,6 +310,7 @@ print(f"file lines: {r2['total_lines']}")
         result = self._run("raise ValueError('test error')")
         self.assertEqual(result["status"], "error")
 
+<<<<<<< HEAD
     def test_concurrent_tool_calls_match_responses(self):
         """Regression for the UDS RPC race: multiple threads inside the
         sandbox calling terminal() concurrently must each receive their own
@@ -299,6 +368,16 @@ else:
         self.assertEqual(result["status"], "success", msg=result)
         self.assertIn("OK 10/10", result["output"],
                       msg=f"Concurrent tool calls mismatched: {result['output']!r}")
+=======
+    def test_memory_error_includes_chunking_hint(self):
+        """MemoryError should steer the model back to chunked file tools."""
+        result = self._run("raise MemoryError('simulated')")
+        self.assertEqual(result["status"], "error")
+        self.assertIn("MemoryError", result.get("error", "") + result.get("output", ""))
+        self.assertIn("read_file", result["output"])
+        self.assertIn("search_files", result["output"])
+        self.assertIn("smaller chunks", result["output"])
+>>>>>>> 690909d1abc6ab07abee1ac519a1c54402865f66
 
     def test_excluded_tool_returns_error(self):
         """Script calling a tool not in the allow-list gets an error from RPC."""
@@ -651,6 +730,13 @@ class TestBuildExecuteCodeSchema(unittest.TestCase):
         self.assertIn("50KB", desc)
         self.assertIn("50 tool calls", desc)
 
+    def test_description_warns_against_loading_large_files_into_memory(self):
+        schema = build_execute_code_schema()
+        desc = schema["description"]
+        self.assertIn("Large files", desc)
+        self.assertIn("read_file", desc)
+        self.assertIn("search_files", desc)
+
     def test_description_mentions_helpers(self):
         schema = build_execute_code_schema()
         desc = schema["description"]
@@ -842,13 +928,14 @@ class TestLoadConfig(unittest.TestCase):
             result = _load_config()
             self.assertIsInstance(result, dict)
 
-    def test_returns_code_execution_section(self):
+    def test_returns_code_execution_section_from_loaded_cli_module(self):
         from tools.code_execution_tool import _load_config
         with patch("hermes_cli.config.read_raw_config",
                    return_value={"code_execution": {"timeout": 120, "max_tool_calls": 10}}):
             result = _load_config()
         self.assertEqual(result, {"timeout": 120, "max_tool_calls": 10})
 
+<<<<<<< HEAD
     def test_does_not_import_interactive_cli(self):
         from tools.code_execution_tool import _load_config
         mock_cli = MagicMock()
@@ -857,6 +944,57 @@ class TestLoadConfig(unittest.TestCase):
              patch("hermes_cli.config.read_raw_config", return_value={}):
             result = _load_config()
         self.assertEqual(result, {})
+=======
+    def test_falls_back_to_hermes_config_without_importing_cli(self):
+        from tools.code_execution_tool import _load_config
+
+        original_cli = sys.modules.pop("cli", None)
+        original_terminal_env = os.environ.get("TERMINAL_ENV")
+        try:
+            os.environ["TERMINAL_ENV"] = "docker"
+            with patch("hermes_cli.config.load_config", return_value={"code_execution": {"timeout": 33, "max_tool_calls": 7}}):
+                result = _load_config()
+
+            self.assertEqual(result, {"timeout": 33, "max_tool_calls": 7})
+            self.assertEqual(os.environ.get("TERMINAL_ENV"), "docker")
+            self.assertNotIn("cli", sys.modules)
+        finally:
+            if original_terminal_env is None:
+                os.environ.pop("TERMINAL_ENV", None)
+            else:
+                os.environ["TERMINAL_ENV"] = original_terminal_env
+            if original_cli is not None:
+                sys.modules["cli"] = original_cli
+            else:
+                sys.modules.pop("cli", None)
+
+
+class TestMemoryLimitHelpers(unittest.TestCase):
+    def test_memory_limit_bytes_from_config_uses_default_when_missing(self):
+        self.assertEqual(
+            _memory_limit_bytes_from_config({}),
+            DEFAULT_MAX_MEMORY_MB * 1024 * 1024,
+        )
+
+    def test_memory_limit_bytes_from_config_supports_disable_with_zero(self):
+        self.assertIsNone(_memory_limit_bytes_from_config({"max_memory_mb": 0}))
+
+    def test_memory_limit_bytes_from_config_rejects_invalid_values(self):
+        self.assertIsNone(_memory_limit_bytes_from_config({"max_memory_mb": "banana"}))
+
+    @unittest.skipIf(sys.platform == "win32", "resource limits are POSIX-only")
+    def test_build_child_preexec_fn_applies_address_space_limit(self):
+        with patch("tools.code_execution_tool.os.setsid") as mock_setsid, \
+             patch("tools.code_execution_tool.resource.setrlimit") as mock_setrlimit:
+            fn = _build_child_preexec_fn(256 * 1024 * 1024)
+            fn()
+
+        mock_setsid.assert_called_once_with()
+        mock_setrlimit.assert_called_once()
+        limit_resource, limits = mock_setrlimit.call_args[0]
+        self.assertEqual(limits, (256 * 1024 * 1024, 256 * 1024 * 1024))
+        self.assertEqual(limit_resource, __import__("resource").RLIMIT_AS)
+>>>>>>> 690909d1abc6ab07abee1ac519a1c54402865f66
 
 
 # ---------------------------------------------------------------------------

@@ -673,7 +673,7 @@ def handle_function_call(
         if function_name in _AGENT_LOOP_TOOLS:
             return json.dumps({"error": f"{function_name} must be handled by the agent loop"})
 
-        # Check plugin hooks for a block directive (unless caller already
+        # Check plugin hooks for a control directive (unless caller already
         # checked — e.g. run_agent._invoke_tool passes skip=True to
         # avoid double-firing the hook).
         #
@@ -684,10 +684,10 @@ def handle_function_call(
         # pass. When skip=True, the caller already fired it — do nothing
         # here.
         if not skip_pre_tool_call_hook:
-            block_message: Optional[str] = None
+            pre_tool_directive: Optional[Dict[str, Any]] = None
             try:
-                from hermes_cli.plugins import get_pre_tool_call_block_message
-                block_message = get_pre_tool_call_block_message(
+                from hermes_cli.plugins import get_pre_tool_call_directive
+                pre_tool_directive = get_pre_tool_call_directive(
                     function_name,
                     function_args,
                     task_id=task_id or "",
@@ -697,8 +697,35 @@ def handle_function_call(
             except Exception:
                 pass
 
+<<<<<<< HEAD
             if block_message is not None:
                 return json.dumps({"error": block_message}, ensure_ascii=False)
+=======
+            if isinstance(pre_tool_directive, dict):
+                if pre_tool_directive.get("action") == "block":
+                    message = pre_tool_directive.get("message")
+                    if isinstance(message, str) and message:
+                        return json.dumps({"error": message}, ensure_ascii=False)
+                elif pre_tool_directive.get("action") == "rewrite":
+                    rewritten_args = pre_tool_directive.get("args")
+                    if isinstance(rewritten_args, dict):
+                        function_args = rewritten_args
+        else:
+            # Still fire the hook for observers — just don't apply control
+            # directives (the caller already handled them).
+            try:
+                from hermes_cli.plugins import invoke_hook
+                invoke_hook(
+                    "pre_tool_call",
+                    tool_name=function_name,
+                    args=function_args,
+                    task_id=task_id or "",
+                    session_id=session_id or "",
+                    tool_call_id=tool_call_id or "",
+                )
+            except Exception:
+                pass
+>>>>>>> 690909d1abc6ab07abee1ac519a1c54402865f66
 
         # Notify the read-loop tracker when a non-read/search tool runs,
         # so the *consecutive* counter resets (reads after other work are fine).

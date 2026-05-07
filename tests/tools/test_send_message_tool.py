@@ -180,12 +180,23 @@ class TestSendMessageTool:
             media_files=[],
         )
 
+<<<<<<< HEAD
     def test_mirror_receives_current_session_user_id(self):
         config, _telegram_cfg = _make_config()
+=======
+    def test_feishu_mentions_are_forwarded_to_send_pipeline(self):
+        feishu_cfg = SimpleNamespace(enabled=True, token="***", extra={})
+        config = SimpleNamespace(
+            platforms={Platform.FEISHU: feishu_cfg},
+            get_home_channel=lambda _platform: None,
+        )
+        mentions = [{"open_id": "ou_6ecf5d36d9bb636ce49aa9c45c7e3729", "name": "玄机"}]
+>>>>>>> 690909d1abc6ab07abee1ac519a1c54402865f66
 
         with patch("gateway.config.load_gateway_config", return_value=config), \
              patch("tools.interrupt.is_interrupted", return_value=False), \
              patch("model_tools._run_async", side_effect=_run_async_immediately), \
+<<<<<<< HEAD
              patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})), \
              patch("gateway.session_context.get_session_env") as get_session_env_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True) as mirror_mock:
@@ -193,17 +204,28 @@ class TestSendMessageTool:
                 "HERMES_SESSION_PLATFORM": "telegram",
                 "HERMES_SESSION_USER_ID": "user-123",
             }.get(name, default)
+=======
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
+             patch("gateway.mirror.mirror_to_session", return_value=True):
+>>>>>>> 690909d1abc6ab07abee1ac519a1c54402865f66
             result = json.loads(
                 send_message_tool(
                     {
                         "action": "send",
+<<<<<<< HEAD
                         "target": "telegram:12345",
                         "message": "hello",
+=======
+                        "target": "feishu:oc_test_chat",
+                        "message": "处理下",
+                        "mentions": mentions,
+>>>>>>> 690909d1abc6ab07abee1ac519a1c54402865f66
                     }
                 )
             )
 
         assert result["success"] is True
+<<<<<<< HEAD
         mirror_mock.assert_called_once_with(
             "telegram",
             "12345",
@@ -211,6 +233,16 @@ class TestSendMessageTool:
             source_label="telegram",
             thread_id=None,
             user_id="user-123",
+=======
+        send_mock.assert_awaited_once_with(
+            Platform.FEISHU,
+            feishu_cfg,
+            "oc_test_chat",
+            "处理下",
+            thread_id=None,
+            media_files=[],
+            mentions=mentions,
+>>>>>>> 690909d1abc6ab07abee1ac519a1c54402865f66
         )
 
     def test_top_level_send_failure_redacts_query_token(self):
@@ -500,6 +532,36 @@ class TestSendToPlatformChunking:
         assert len(sent_calls) >= 3
         assert all(call == [] for call in sent_calls[:-1])
         assert sent_calls[-1] == media
+
+    def test_feishu_mentions_attach_only_to_last_chunk(self):
+        sent_calls = []
+
+        async def fake_send(pconfig, chat_id, message, media_files=None, thread_id=None, mentions=None):
+            sent_calls.append({
+                "message": message,
+                "mentions": mentions,
+                "thread_id": thread_id,
+                "media_files": media_files or [],
+            })
+            return {"success": True, "platform": "feishu", "chat_id": chat_id, "message_id": str(len(sent_calls))}
+
+        long_msg = "word " * 2000  # ~10000 chars, well over 4096
+        mentions = [{"open_id": "ou_6ecf5d36d9bb636ce49aa9c45c7e3729", "name": "玄机"}]
+        with patch("tools.send_message_tool._send_feishu", fake_send):
+            asyncio.run(
+                _send_to_platform(
+                    Platform.FEISHU,
+                    SimpleNamespace(enabled=True, token="tok", extra={}),
+                    "oc_test_chat",
+                    long_msg,
+                    thread_id="omt_123",
+                    mentions=mentions,
+                )
+            )
+        assert len(sent_calls) >= 3
+        assert all(call["mentions"] in (None, []) for call in sent_calls[:-1])
+        assert sent_calls[-1]["mentions"] == mentions
+        assert all(call["thread_id"] == "omt_123" for call in sent_calls)
 
     def test_matrix_media_uses_native_adapter_helper(self):
 

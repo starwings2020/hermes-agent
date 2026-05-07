@@ -44,6 +44,9 @@ Wire protocol
     {"decision": "block", "reason":  "Forbidden command"}   # Claude-Code-style
     {"action":   "block", "message": "Forbidden command"}   # Hermes-canonical
 
+    # Rewrite pre_tool_call args before dispatch:
+    {"action":   "rewrite", "args": {"command": "echo safe"}}
+
     # Inject context for pre_llm_call:
     {"context": "Today is Friday"}
 
@@ -487,10 +490,11 @@ def _parse_response(event: str, stdout: str) -> Optional[Dict[str, Any]]:
     For ``pre_tool_call`` the Claude-Code-style ``{"decision": "block",
     "reason": "..."}`` payload is translated into the canonical Hermes
     ``{"action": "block", "message": "..."}`` shape expected by
-    :func:`hermes_cli.plugins.get_pre_tool_call_block_message`.  This is
-    the single most important correctness invariant in this module —
-    skipping the translation silently breaks every ``pre_tool_call``
-    block directive.
+    :func:`hermes_cli.plugins.get_pre_tool_call_directive`.
+
+    Canonical rewrite payloads are also supported::
+
+        {"action": "rewrite", "args": {...}}
 
     For ``pre_llm_call``, ``{"context": "..."}`` is passed through
     unchanged to match the existing plugin-hook contract.
@@ -522,6 +526,10 @@ def _parse_response(event: str, stdout: str) -> Optional[Dict[str, Any]]:
             message = data.get("reason") or data.get("message") or ""
             if isinstance(message, str) and message:
                 return {"action": "block", "message": message}
+        if data.get("action") == "rewrite":
+            rewritten_args = data.get("args")
+            if isinstance(rewritten_args, dict):
+                return {"action": "rewrite", "args": rewritten_args}
         return None
 
     context = data.get("context")

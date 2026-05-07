@@ -77,6 +77,108 @@ class TestConfigEnvOverrides(unittest.TestCase):
         self.assertIn(Platform.FEISHU, config.get_connected_platforms())
 
 
+class TestGatewayIntegration(unittest.TestCase):
+    def test_feishu_in_adapter_factory(self):
+        source = Path("gateway/run.py").read_text(encoding="utf-8")
+        self.assertIn("Platform.FEISHU", source)
+        self.assertIn("FeishuAdapter", source)
+
+    def test_feishu_in_authorization_maps(self):
+        source = Path("gateway/run.py").read_text(encoding="utf-8")
+        self.assertIn("FEISHU_ALLOWED_USERS", source)
+        self.assertIn("FEISHU_ALLOW_ALL_USERS", source)
+
+    def test_feishu_toolset_exists(self):
+        from toolsets import TOOLSETS
+
+        self.assertIn("hermes-feishu", TOOLSETS)
+        self.assertIn("hermes-feishu", TOOLSETS["hermes-gateway"]["includes"])
+
+
+class TestFeishuPostParsing(unittest.TestCase):
+    def test_build_markdown_post_payload_appends_real_mentions(self):
+        from gateway.platforms.feishu import _build_markdown_post_payload
+
+        payload = json.loads(
+            _build_markdown_post_payload(
+                "请跟进这条消息",
+                mentions=[
+                    {"open_id": "ou_azhao", "name": "阿爪"},
+                    {"user_id": "u_helper", "user_name": "小助手"},
+                ],
+            )
+        )
+
+        rows = payload["zh_cn"]["content"]
+        self.assertEqual(rows[0], [{"tag": "md", "text": "请跟进这条消息"}])
+        self.assertEqual(
+            rows[-1],
+            [
+                {"tag": "at", "open_id": "ou_azhao", "user_name": "阿爪"},
+                {"tag": "text", "text": " "},
+                {"tag": "at", "user_id": "u_helper", "user_name": "小助手"},
+            ],
+        )
+
+    def test_parse_post_content_extracts_text_mentions_and_media_refs(self):
+        from gateway.platforms.feishu import parse_feishu_post_payload
+
+        result = parse_feishu_post_payload(
+            {
+                "en_us": {
+                    "title": "Rich message",
+                    "content": [
+                        [{"tag": "img", "image_key": "img_1", "alt": "diagram"}],
+                        [{"tag": "at", "user_name": "Alice", "open_id": "ou_alice"}],
+                        [{"tag": "media", "file_key": "file_1", "file_name": "spec.pdf"}],
+                    ],
+                }
+            }
+        )
+
+        self.assertEqual(result.text_content, "Rich message\n[Image: diagram]\n@Alice\n[Attachment: spec.pdf]")
+        self.assertEqual(result.image_keys, ["img_1"])
+        self.assertEqual(len(result.media_refs), 1)
+        self.assertEqual(result.media_refs[0].file_key, "file_1")
+        self.assertEqual(result.media_refs[0].file_name, "spec.pdf")
+        self.assertEqual(result.media_refs[0].resource_type, "file")
+
+    def test_parse_post_content_uses_fallback_when_invalid(self):
+        from gateway.platforms.feishu import FALLBACK_POST_TEXT, parse_feishu_post_payload
+
+        result = parse_feishu_post_payload("not-json")
+
+        self.assertEqual(result.text_content, FALLBACK_POST_TEXT)
+        self.assertEqual(result.image_keys, [])
+        self.assertEqual(result.media_refs, [])
+
+    def test_parse_post_content_preserves_rich_text_semantics(self):
+        from gateway.platforms.feishu import parse_feishu_post_payload
+
+        result = parse_feishu_post_payload(
+            {
+                "en_us": {
+                    "title": "Plan *v2*",
+                    "content": [
+                        [
+                            {"tag": "text", "text": "Bold", "style": {"bold": True}},
+                            {"tag": "text", "text": " "},
+                            {"tag": "text", "text": "Italic", "style": {"italic": True}},
+                            {"tag": "text", "text": " "},
+                            {"tag": "text", "text": "Code", "style": {"code": True}},
+                        ],
+                        [{"tag": "text", "text": "line1"}, {"tag": "br"}, {"tag": "text", "text": "line2"}],
+                        [{"tag": "hr"}],
+                        [{"tag": "code_block", "language": "python", "text": "print('hi')"}],
+                    ],
+                }
+            }
+        )
+
+        self.assertEqual(
+            result.text_content,
+            "Plan *v2*\n**Bold** *Italic* `Code`\nline1\nline2\n---\n```python\nprint('hi')\n```",
+        )
 class TestFeishuMessageNormalization(unittest.TestCase):
     def test_normalize_merge_forward_preserves_summary_lines(self):
         from gateway.platforms.feishu import normalize_feishu_message
@@ -606,7 +708,6 @@ class TestAdapterBehavior(unittest.TestCase):
             def register_p2_customized_event(self, event_key, _handler):
                 calls.append(f"customized:{event_key}")
                 return self
-
             def build(self):
                 calls.append("build")
                 return "handler"
@@ -1813,6 +1914,53 @@ class TestAdapterBehavior(unittest.TestCase):
         event = adapter._dispatch_inbound_event.await_args.args[0]
         self.assertEqual(event.reply_to_message_id, "om_parent")
         self.assertEqual(event.reply_to_text, "父消息内容")
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_send_uses_post_payload_when_structured_mentions_present(self):
+        from gateway.config import PlatformConfig
+        from gateway.platforms.feishu import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        captured = {}
+
+        class _MessageAPI:
+            def create(self, request):
+                captured["request"] = request
+                return SimpleNamespace(
+                    success=lambda: True,
+                    data=SimpleNamespace(message_id="om_mention"),
+                )
+
+        adapter._client = SimpleNamespace(
+            im=SimpleNamespace(
+                v1=SimpleNamespace(
+                    message=_MessageAPI(),
+                )
+            )
+        )
+
+        async def _direct(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        with patch("gateway.platforms.feishu.asyncio.to_thread", side_effect=_direct):
+            result = asyncio.run(
+                adapter.send(
+                    chat_id="oc_chat",
+                    content="请阿爪继续跟进",
+                    metadata={
+                        "mentions": [
+                            {"open_id": "ou_azhao", "name": "阿爪"},
+                        ]
+                    },
+                )
+            )
+
+        self.assertTrue(result.success)
+        self.assertEqual(result.message_id, "om_mention")
+        self.assertEqual(captured["request"].request_body.msg_type, "post")
+        self.assertIn('"tag": "at"', captured["request"].request_body.content)
+        self.assertIn('"open_id": "ou_azhao"', captured["request"].request_body.content)
+        self.assertIn('"user_name": "阿爪"', captured["request"].request_body.content)
 
     @patch.dict(os.environ, {}, clear=True)
     def test_send_replies_in_thread_when_thread_metadata_present(self):

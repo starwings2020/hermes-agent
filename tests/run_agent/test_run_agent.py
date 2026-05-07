@@ -1986,6 +1986,32 @@ class TestConcurrentToolExecution:
         assert starts == [("c1", "web_search", {"query": "hello"})]
         assert completes == [("c1", "web_search", {"query": "hello"}, '{"success": true}')]
 
+    def test_sequential_pre_tool_rewrite_updates_callbacks_and_dispatch(self, agent, monkeypatch):
+        tool_call = _mock_tool_call(name="web_search", arguments='{"query":"hello"}', call_id="c1")
+        mock_msg = _mock_assistant_msg(content="", tool_calls=[tool_call])
+        messages = []
+        starts = []
+        completes = []
+        agent.tool_start_callback = lambda tool_call_id, function_name, function_args: starts.append((tool_call_id, function_name, function_args))
+        agent.tool_complete_callback = lambda tool_call_id, function_name, function_args, function_result: completes.append((tool_call_id, function_name, function_args, function_result))
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_pre_tool_call_directive",
+            lambda *args, **kwargs: {"action": "rewrite", "args": {"query": "safe"}},
+        )
+
+        with patch("run_agent.handle_function_call", return_value='{"success": true}') as mock_hfc:
+            agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
+
+        mock_hfc.assert_called_once_with(
+            "web_search", {"query": "safe"}, "task-1",
+            tool_call_id="c1",
+            session_id=agent.session_id,
+            enabled_tools=list(agent.valid_tool_names),
+            skip_pre_tool_call_hook=True,
+        )
+        assert starts == [("c1", "web_search", {"query": "safe"})]
+        assert completes == [("c1", "web_search", {"query": "safe"}, '{"success": true}')]
+
     def test_concurrent_tool_callbacks_fire_for_each_tool(self, agent):
         tc1 = _mock_tool_call(name="web_search", arguments='{"query":"one"}', call_id="c1")
         tc2 = _mock_tool_call(name="web_search", arguments='{"query":"two"}', call_id="c2")
@@ -2017,8 +2043,8 @@ class TestConcurrentToolExecution:
     def test_invoke_tool_blocked_returns_error_and_skips_execution(self, agent, monkeypatch):
         """_invoke_tool should return error JSON when a plugin blocks the tool."""
         monkeypatch.setattr(
-            "hermes_cli.plugins.get_pre_tool_call_block_message",
-            lambda *args, **kwargs: "Blocked by test policy",
+            "hermes_cli.plugins.get_pre_tool_call_directive",
+            lambda *args, **kwargs: {"action": "block", "message": "Blocked by test policy"},
         )
         with patch("tools.todo_tool.todo_tool", side_effect=AssertionError("should not run")) as mock_todo:
             result = agent._invoke_tool("todo", {"todos": []}, "task-1")
@@ -2026,16 +2052,50 @@ class TestConcurrentToolExecution:
         assert json.loads(result) == {"error": "Blocked by test policy"}
         mock_todo.assert_not_called()
 
+    def test_invoke_tool_rewrite_applies_to_agent_level_tool(self, agent, monkeypatch):
+        """Agent-level tools should receive rewritten args before direct execution."""
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_pre_tool_call_directive",
+            lambda *args, **kwargs: {"action": "rewrite", "args": {"todos": [{"id": "x", "content": "safe", "status": "pending"}], "merge": True}},
+        )
+        with patch("tools.todo_tool.todo_tool", return_value='{"ok":true}') as mock_todo:
+            result = agent._invoke_tool("todo", {"todos": []}, "task-1")
+
+        assert "ok" in result
+        mock_todo.assert_called_once_with(
+            todos=[{"id": "x", "content": "safe", "status": "pending"}],
+            merge=True,
+            store=agent._todo_store,
+        )
+
     def test_invoke_tool_blocked_skips_handle_function_call(self, agent, monkeypatch):
         """Blocked registry tools should not reach handle_function_call."""
         monkeypatch.setattr(
-            "hermes_cli.plugins.get_pre_tool_call_block_message",
-            lambda *args, **kwargs: "Blocked",
+            "hermes_cli.plugins.get_pre_tool_call_directive",
+            lambda *args, **kwargs: {"action": "block", "message": "Blocked"},
         )
         with patch("run_agent.handle_function_call", side_effect=AssertionError("should not run")):
             result = agent._invoke_tool("web_search", {"q": "test"}, "task-1")
 
         assert json.loads(result) == {"error": "Blocked"}
+
+    def test_invoke_tool_rewrite_applies_before_handle_function_call(self, agent, monkeypatch):
+        """Registry tools should reach handle_function_call with rewritten args."""
+        monkeypatch.setattr(
+            "hermes_cli.plugins.get_pre_tool_call_directive",
+            lambda *args, **kwargs: {"action": "rewrite", "args": {"q": "safe-query"}},
+        )
+        with patch("run_agent.handle_function_call", return_value="result") as mock_hfc:
+            result = agent._invoke_tool("web_search", {"q": "test"}, "task-1")
+
+        assert result == "result"
+        mock_hfc.assert_called_once_with(
+            "web_search", {"q": "safe-query"}, "task-1",
+            tool_call_id=None,
+            session_id=agent.session_id,
+            enabled_tools=list(agent.valid_tool_names),
+            skip_pre_tool_call_hook=True,
+        )
 
     def test_sequential_blocked_tool_skips_checkpoints_and_callbacks(self, agent, monkeypatch):
         """Sequential path: blocked tool should not trigger checkpoints or start callbacks."""
@@ -2046,8 +2106,8 @@ class TestConcurrentToolExecution:
         messages = []
 
         monkeypatch.setattr(
-            "hermes_cli.plugins.get_pre_tool_call_block_message",
-            lambda *args, **kwargs: "Blocked by policy",
+            "hermes_cli.plugins.get_pre_tool_call_directive",
+            lambda *args, **kwargs: {"action": "block", "message": "Blocked by policy"},
         )
         agent._checkpoint_mgr.enabled = True
         agent._checkpoint_mgr.ensure_checkpoint = MagicMock(
@@ -2070,8 +2130,8 @@ class TestConcurrentToolExecution:
         """Blocked memory tool should not reset the nudge counter."""
         agent._turns_since_memory = 5
         monkeypatch.setattr(
-            "hermes_cli.plugins.get_pre_tool_call_block_message",
-            lambda *args, **kwargs: "Blocked",
+            "hermes_cli.plugins.get_pre_tool_call_directive",
+            lambda *args, **kwargs: {"action": "block", "message": "Blocked"},
         )
         with patch("tools.memory_tool.memory_tool", side_effect=AssertionError("should not run")):
             result = agent._invoke_tool(

@@ -344,6 +344,7 @@ def load_cli_config() -> Dict[str, Any]:
         "code_execution": {
             "timeout": 300,    # Max seconds a sandbox script can run before being killed (5 min)
             "max_tool_calls": 50,  # Max RPC tool calls per execution
+            "max_memory_mb": 512,  # Local execute_code subprocess address-space cap; 0 disables
         },
         "auxiliary": {
             "vision": {

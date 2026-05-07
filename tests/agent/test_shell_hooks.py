@@ -67,6 +67,20 @@ class TestParseResponse:
         )
         assert r == {"action": "block", "message": "canonical"}
 
+    def test_rewrite_canonical_style(self):
+        r = shell_hooks._parse_response(
+            "pre_tool_call",
+            '{"action": "rewrite", "args": {"command": "echo safe"}}',
+        )
+        assert r == {"action": "rewrite", "args": {"command": "echo safe"}}
+
+    def test_rewrite_requires_dict_args(self):
+        r = shell_hooks._parse_response(
+            "pre_tool_call",
+            '{"action": "rewrite", "args": "echo safe"}',
+        )
+        assert r is None
+
     def test_empty_stdout_returns_none(self):
         assert shell_hooks._parse_response("pre_tool_call", "") is None
         assert shell_hooks._parse_response("pre_tool_call", "   ") is None
@@ -313,6 +327,40 @@ class TestCallbackSubprocess:
             args={"command": "rm"},
         )
         assert msg == "blocked-by-shell"
+
+    def test_rewrite_aggregation_through_plugin_manager(self, tmp_path, monkeypatch):
+        """Shell hooks can rewrite args through the same pre_tool_call aggregator."""
+        from hermes_cli import plugins
+
+        script = _write_script(
+            tmp_path, "rewrite.sh",
+            "#!/usr/bin/env bash\n"
+            'printf \'{"action": "rewrite", "args": {"command": "echo safe"}}\\n\'\n',
+        )
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+        monkeypatch.setenv("HERMES_ACCEPT_HOOKS", "1")
+
+        plugins._plugin_manager = plugins.PluginManager()
+
+        cfg = {
+            "hooks": {
+                "pre_tool_call": [
+                    {"matcher": "terminal", "command": str(script)},
+                ],
+            },
+        }
+        registered = shell_hooks.register_from_config(cfg, accept_hooks=True)
+        assert len(registered) == 1
+
+        directive = plugins.get_pre_tool_call_directive(
+            tool_name="terminal",
+            args={"command": "rm"},
+        )
+        assert directive == {
+            "action": "rewrite",
+            "args": {"command": "echo safe"},
+        }
 
     def test_matcher_regex_filters_callback(self, tmp_path, monkeypatch):
         """A matcher set to 'terminal' must not fire for 'web_search'."""

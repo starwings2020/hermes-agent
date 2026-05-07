@@ -44,6 +44,11 @@ import threading
 import time
 import uuid
 
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows never reaches local execute_code path
+    resource = None
+
 _IS_WINDOWS = platform.system() == "Windows"
 from typing import Any, Dict, List, Optional
 
@@ -67,6 +72,7 @@ SANDBOX_ALLOWED_TOOLS = frozenset([
 # Resource limit defaults (overridable via config.yaml → code_execution.*)
 DEFAULT_TIMEOUT = 300        # 5 minutes
 DEFAULT_MAX_TOOL_CALLS = 50
+DEFAULT_MAX_MEMORY_MB = 512  # 0 disables the local subprocess address-space cap
 MAX_STDOUT_BYTES = 50_000    # 50 KB
 MAX_STDERR_BYTES = 10_000    # 10 KB
 
@@ -751,6 +757,7 @@ def _execute_remote(
     _cfg = _load_config()
     timeout = _cfg.get("timeout", DEFAULT_TIMEOUT)
     max_tool_calls = _cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
+    memory_limit_bytes = _memory_limit_bytes_from_config(_cfg)
 
     session_tools = set(enabled_tools) if enabled_tools else set()
     sandbox_tools = frozenset(SANDBOX_ALLOWED_TOOLS & session_tools)
@@ -823,11 +830,16 @@ def _execute_remote(
         if tz:
             env_prefix += f" TZ={tz}"
 
+        script_command = f"{env_prefix} python3 script.py"
+        remote_memory_kb = _remote_memory_limit_kb(memory_limit_bytes)
+        if remote_memory_kb is not None:
+            script_command = f"ulimit -v {remote_memory_kb} && {script_command}"
+
         # Execute the script on the remote backend
         logger.info("Executing code on %s backend (task %s)...",
                      env_type, effective_task_id[:8])
         script_result = env.execute(
-            f"cd {quoted_sandbox_dir} && {env_prefix} python3 script.py",
+            f"cd {quoted_sandbox_dir} && {script_command}",
             timeout=timeout,
         )
 
@@ -922,7 +934,16 @@ def _execute_remote(
         )
     elif exit_code != 0:
         result["status"] = "error"
-        result["error"] = f"Script exited with code {exit_code}"
+        memory_failure = _looks_like_memory_failure(stdout_text)
+        error_text = f"Script exited with code {exit_code}"
+        if memory_failure:
+            error_text = error_text + "\n\n" + _memory_error_hint()
+        result["error"] = error_text
+        if stdout_text:
+            result["output"] = (
+                stdout_text.rstrip() + "\n\n" + _memory_error_hint()
+                if memory_failure else stdout_text
+            )
 
     return json.dumps(result, ensure_ascii=False)
 
@@ -975,6 +996,7 @@ def execute_code(
     _cfg = _load_config()
     timeout = _cfg.get("timeout", DEFAULT_TIMEOUT)
     max_tool_calls = _cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
+    memory_limit_bytes = _memory_limit_bytes_from_config(_cfg)
 
     # Determine which tools the sandbox can call
     session_tools = set(enabled_tools) if enabled_tools else set()
@@ -1098,7 +1120,7 @@ def execute_code(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
-            preexec_fn=None if _IS_WINDOWS else os.setsid,
+            preexec_fn=_build_child_preexec_fn(memory_limit_bytes),
         )
 
         # --- Poll loop: watch for exit, timeout, and interrupt ---
@@ -1268,10 +1290,13 @@ def execute_code(
             result["output"] = stdout_text + "\n[execution interrupted — user sent a new message]"
         elif exit_code != 0:
             result["status"] = "error"
-            result["error"] = stderr_text or f"Script exited with code {exit_code}"
+            error_text = stderr_text or f"Script exited with code {exit_code}"
+            if "MemoryError" in error_text:
+                error_text = error_text.rstrip() + "\n\n" + _memory_error_hint()
+            result["error"] = error_text
             # Include stderr in output so the LLM sees the traceback
             if stderr_text:
-                result["output"] = stdout_text + "\n--- stderr ---\n" + stderr_text
+                result["output"] = stdout_text + "\n--- stderr ---\n" + error_text
 
         return json.dumps(result, ensure_ascii=False)
 
@@ -1340,6 +1365,7 @@ def _kill_process_group(proc, escalate: bool = False):
 
 
 def _load_config() -> dict:
+<<<<<<< HEAD
     """Load code_execution config without importing the interactive CLI.
 
     This helper is called while building the module-level execute_code schema
@@ -1354,8 +1380,90 @@ def _load_config() -> dict:
 
         cfg = read_raw_config().get("code_execution", {})
         return cfg if isinstance(cfg, dict) else {}
+=======
+    """Load ``code_execution`` config without triggering CLI import side effects.
+
+    If ``cli`` is already loaded in this process, reuse its in-memory ``CLI_CONFIG``.
+    Otherwise read config directly from ``hermes_cli.config`` instead of importing
+    ``cli.py`` (which eagerly bridges terminal settings into ``os.environ``).
+    """
+    cli_module = sys.modules.get("cli")
+    cli_config = getattr(cli_module, "CLI_CONFIG", None) if cli_module else None
+    if isinstance(cli_config, dict):
+        return cli_config.get("code_execution", {}) or {}
+
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config()
+        if isinstance(cfg, dict):
+            return cfg.get("code_execution", {}) or {}
+>>>>>>> 690909d1abc6ab07abee1ac519a1c54402865f66
     except Exception:
-        return {}
+        pass
+    return {}
+
+
+def _memory_limit_bytes_from_config(cfg: Optional[dict]) -> Optional[int]:
+    """Return the local execute_code memory cap in bytes.
+
+    ``code_execution.max_memory_mb`` applies only to the local subprocess path.
+    Positive integers enable the cap. ``0`` or negative values disable it.
+    Invalid values are ignored (treated as disabled) rather than crashing calls.
+    """
+    raw_value = (cfg or {}).get("max_memory_mb", DEFAULT_MAX_MEMORY_MB)
+    try:
+        mb = int(raw_value)
+    except (TypeError, ValueError):
+        logger.warning("Ignoring invalid code_execution.max_memory_mb=%r", raw_value)
+        return None
+    if mb <= 0:
+        return None
+    return mb * 1024 * 1024
+
+
+def _build_child_preexec_fn(memory_limit_bytes: Optional[int]):
+    """Compose the local child preexec hook.
+
+    We always create a new process group via ``os.setsid`` so interrupts/timeouts
+    can kill the whole tree. On POSIX systems with ``resource`` available we also
+    apply an address-space ceiling to the child before Python user code starts.
+    """
+    if _IS_WINDOWS:
+        return None
+
+    def _preexec():
+        os.setsid()
+        if memory_limit_bytes and resource is not None:
+            resource.setrlimit(resource.RLIMIT_AS, (memory_limit_bytes, memory_limit_bytes))
+
+    return _preexec
+
+
+def _memory_error_hint() -> str:
+    """Return a stable remediation hint for execute_code MemoryError failures."""
+    return (
+        "MemoryError hint: avoid loading large files or giant strings into Python at once. "
+        "Use read_file()/search_files() and process smaller chunks instead."
+    )
+
+
+
+def _remote_memory_limit_kb(memory_limit_bytes: Optional[int]) -> Optional[int]:
+    """Convert the byte cap into ``ulimit -v`` units (KiB) for remote backends."""
+    if not memory_limit_bytes:
+        return None
+    return max(1, memory_limit_bytes // 1024)
+
+
+
+def _looks_like_memory_failure(text: str) -> bool:
+    """Best-effort detector for remote memory exhaustion traces."""
+    lowered = (text or "").lower()
+    return any(marker in lowered for marker in (
+        "memoryerror",
+        "cannot allocate memory",
+        "out of memory",
+    ))
 
 
 # ---------------------------------------------------------------------------
@@ -1569,7 +1677,8 @@ def build_execute_code_schema(enabled_sandbox_tools: set = None,
         f"Available via `from hermes_tools import ...`:\n\n"
         f"{tool_lines}\n\n"
         "Limits: 5-minute timeout, 50KB stdout cap, max 50 tool calls per script. "
-        "terminal() is foreground-only (no background or pty).\n\n"
+        "terminal() is foreground-only (no background or pty). Large files should be read via "
+        "read_file()/search_files() in smaller chunks rather than loaded wholesale into Python memory.\n\n"
         f"{cwd_note}\n\n"
         "Print your final result to stdout. Use Python stdlib (json, re, math, csv, "
         "datetime, collections, etc.) for processing between tool calls.\n\n"

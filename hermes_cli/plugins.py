@@ -1166,23 +1166,24 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> List[Any]:
 
 
 
-def get_pre_tool_call_block_message(
+def get_pre_tool_call_directive(
     tool_name: str,
     args: Optional[Dict[str, Any]],
     task_id: str = "",
     session_id: str = "",
     tool_call_id: str = "",
-) -> Optional[str]:
-    """Check ``pre_tool_call`` hooks for a blocking directive.
+) -> Optional[Dict[str, Any]]:
+    """Return the first valid ``pre_tool_call`` control directive.
 
-    Plugins that need to enforce policy (rate limiting, security
-    restrictions, approval workflows) can return::
+    Supported directives are::
 
         {"action": "block", "message": "Reason the tool was blocked"}
+        {"action": "rewrite", "args": {"command": "echo safe"}}
 
-    from their ``pre_tool_call`` callback.  The first valid block
-    directive wins.  Invalid or irrelevant hook return values are
-    silently ignored so existing observer-only hooks are unaffected.
+    ``block`` aborts execution and surfaces the message to the model.
+    ``rewrite`` replaces the tool args before dispatch.  The first valid
+    directive wins; invalid or irrelevant hook returns are ignored so
+    observer-only hooks remain unaffected.
     """
     hook_results = invoke_hook(
         "pre_tool_call",
@@ -1196,12 +1197,39 @@ def get_pre_tool_call_block_message(
     for result in hook_results:
         if not isinstance(result, dict):
             continue
-        if result.get("action") != "block":
-            continue
-        message = result.get("message")
+        action = result.get("action")
+        if action == "block":
+            message = result.get("message")
+            if isinstance(message, str) and message:
+                return {"action": "block", "message": message}
+        elif action == "rewrite":
+            rewritten_args = result.get("args")
+            if isinstance(rewritten_args, dict):
+                return {"action": "rewrite", "args": rewritten_args}
+
+    return None
+
+
+
+def get_pre_tool_call_block_message(
+    tool_name: str,
+    args: Optional[Dict[str, Any]],
+    task_id: str = "",
+    session_id: str = "",
+    tool_call_id: str = "",
+) -> Optional[str]:
+    """Backward-compatible block-only view of ``pre_tool_call`` hooks."""
+    directive = get_pre_tool_call_directive(
+        tool_name,
+        args,
+        task_id=task_id,
+        session_id=session_id,
+        tool_call_id=tool_call_id,
+    )
+    if isinstance(directive, dict) and directive.get("action") == "block":
+        message = directive.get("message")
         if isinstance(message, str) and message:
             return message
-
     return None
 
 
