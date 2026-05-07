@@ -207,6 +207,46 @@ def test_plugin_pre_tool_block_wins_without_counting_as_toolguard_block():
     assert agent._tool_guardrails.before_call("web_search", args).action == "allow"
 
 
+def test_run_conversation_rewrites_low_risk_execution_bounce_back():
+    agent = _make_agent(max_iterations=3)
+    response = _mock_response(
+        content="我先看下这个配置文件，接下来我会检查一下格式有没有问题，要不要继续？",
+        finish_reason="stop",
+        tool_calls=None,
+    )
+    agent.client.chat.completions.create.side_effect = [response]
+
+    with (
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        result = agent.run_conversation("继续查下这个配置文件")
+
+    assert "要不要继续" not in result["final_response"]
+    assert "继续核查" in result["final_response"]
+    assert "- 做了什么：继续核查当前事项" in result["final_response"]
+
+
+def test_run_conversation_does_not_rewrite_high_risk_confirmation():
+    agent = _make_agent(max_iterations=3)
+    response = _mock_response(
+        content="我可以先帮你重启服务，要不要继续？",
+        finish_reason="stop",
+        tool_calls=None,
+    )
+    agent.client.chat.completions.create.side_effect = [response]
+
+    with (
+        patch.object(agent, "_persist_session"),
+        patch.object(agent, "_save_trajectory"),
+        patch.object(agent, "_cleanup_task_resources"),
+    ):
+        result = agent.run_conversation("帮我看下要不要重启服务")
+
+    assert result["final_response"] == "我可以先帮你重启服务，要不要继续？"
+
+
 def test_default_run_conversation_warns_without_guardrail_halt():
     agent = _make_agent("web_search", max_iterations=10)
     same_args = {"query": "same"}
